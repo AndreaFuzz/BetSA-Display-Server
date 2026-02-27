@@ -58,8 +58,18 @@ function fetchWithTimeout(url, opts = {}, timeoutMs = 10000) {
 
 /* choose live primary NIC + MAC each announce */
 function detectPrimaryIPv4() {
-  for (const [name, nics] of Object.entries(os.networkInterfaces())) {
-    for (const nic of nics) {
+  const interfaces = os.networkInterfaces();
+
+  // Prefer WireGuard tunnel IP when available.
+  const wg0 = interfaces.wg0 || [];
+  for (const nic of wg0) {
+    if (nic && nic.family === "IPv4" && !nic.internal) {
+      return { name: "wg0", ip: nic.address, mac: nic.mac };
+    }
+  }
+
+  for (const [name, nics] of Object.entries(interfaces)) {
+    for (const nic of nics || []) {
       if (nic && nic.family === "IPv4" && !nic.internal) {
         return { name, ip: nic.address, mac: nic.mac };
       }
