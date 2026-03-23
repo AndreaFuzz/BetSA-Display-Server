@@ -20,6 +20,7 @@ const { getLatestPatch } = require("./patch-info");
 const autopatch = require("./auto-patch");
 const { initScreenControllers } = require("./screen-map");
 const { HdmiBrowserSupervisor, stopBrowsersServiceNow } = require("./hdmiBrowsersHelper");
+const { syncChromeWhitelist } = require("./chrome-whitelist-sync");
 const PORT = 8080;
 const STATE_FILE = "/home/admin/kiosk/urls.json";
 const POINTER_FILE = "/home/admin/kiosk/pointer.json";
@@ -487,6 +488,10 @@ app.post("/customer-device", (req, res) => {
   safeAnnounceMouse(hidden);
 
   if (customerDeviceChanged) {
+    const syncResult = syncChromeWhitelist(customer_device);
+    console.log(
+      `[customer-device] chrome whitelist synced (${syncResult.allowlistCount} entries, customer_device=${customer_device}, fallbackOpen=${syncResult.fallbackOpen})`
+    );
     setCustomerDeviceExtension(customer_device);
   }
 
