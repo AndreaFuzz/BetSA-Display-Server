@@ -23,6 +23,7 @@ const { HdmiBrowserSupervisor, stopBrowsersServiceNow } = require("./hdmiBrowser
 const PORT = 8080;
 const STATE_FILE = "/home/admin/kiosk/urls.json";
 const POINTER_FILE = "/home/admin/kiosk/pointer.json";
+const CUSTOMER_DEVICE_FILE = "/home/admin/kiosk/customer-device.json";
 const SCREEN_PORT = { "1": 9222, "2": 9223 };
 const HUB = "http://10.1.220.219:7070";
 const URLS_TS_FILE = "/home/admin/kiosk/urls.changed.json";
@@ -106,6 +107,19 @@ function announceMouse(hidden) {
   const mac = currentMac();
   postToHub("/device/mouse", { mac, mouse: { hidden } });
 }
+function safeAnnounceMouse(hidden) {
+  try { announceMouse(hidden); }
+  catch (e) { console.error("[mouse] announce failed:", e); }
+}
+
+function announceCustomerDevice(customerDevice) {
+  const mac = currentMac();
+  postToHub("/device/customer-device", { mac, customer_device: customerDevice });
+}
+function safeAnnounceCustomerDevice(customerDevice) {
+  try { announceCustomerDevice(customerDevice); }
+  catch (e) { console.error("[customer-device] announce failed:", e); }
+}
 
 function announceSelf() {
   const mac = currentMac();
@@ -113,6 +127,7 @@ function announceSelf() {
     mac,
     urls: loadState(),
     mouse: loadPointerState(),
+    customer_device: loadCustomerDeviceState().customer_device,
     diag: getDiagnostics()
   });
 }
@@ -344,6 +359,28 @@ function showCursor() {
   catch (e) { console.error("[mouse] show failed:", e); }
 }
 
+/* customer-device helpers */
+function loadCustomerDeviceState() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CUSTOMER_DEVICE_FILE, "utf8"));
+    if (typeof parsed?.customer_device === "boolean") return { customer_device: parsed.customer_device };
+  } catch {}
+  return { customer_device: false };
+}
+function saveCustomerDeviceState(state) {
+  try {
+    fs.mkdirSync(path.dirname(CUSTOMER_DEVICE_FILE), { recursive: true });
+    fs.writeFileSync(CUSTOMER_DEVICE_FILE, JSON.stringify(state, null, 2));
+  } catch (e) { console.error("[customer-device] persist failed:", e); }
+}
+function setCustomerDeviceExtension(enabled) {
+  try {
+    execSync(`betsa-extension ${enabled ? "on" : "off"}`, { stdio: "ignore" });
+  } catch (e) {
+    console.error(`[customer-device] betsa-extension ${enabled ? "on" : "off"} failed:`, e);
+  }
+}
+
 /* initialisation */
 (() => {
   const firstBoot = !fs.existsSync(INIT_FILE);
@@ -425,8 +462,35 @@ app.post("/mouse", (req, res) => {
   if (hidden && !wasHidden) hideCursor();
   if (!hidden && wasHidden) showCursor();
   savePointerState({ hidden });
-  announceMouse(hidden);
+  safeAnnounceMouse(hidden);
   res.json({ hidden });
+});
+
+app.get("/customer-device", (_, res) => res.json(loadCustomerDeviceState()));
+app.post("/customer-device", (req, res) => {
+  const { customer_device } = req.body || {};
+  if (typeof customer_device !== "boolean") {
+    return res.status(400).json({ error: 'Expecting JSON body { "customer_device": true|false }' });
+  }
+  const previousState = loadCustomerDeviceState();
+  const previousCustomerDevice = previousState.customer_device;
+  const customerDeviceChanged = previousCustomerDevice !== customer_device;
+
+  saveCustomerDeviceState({ customer_device });
+  safeAnnounceCustomerDevice(customer_device);
+
+  const hidden = !customer_device;
+  const wasHidden = isCursorHidden();
+  if (hidden && !wasHidden) hideCursor();
+  if (!hidden && wasHidden) showCursor();
+  savePointerState({ hidden });
+  safeAnnounceMouse(hidden);
+
+  if (customerDeviceChanged) {
+    setCustomerDeviceExtension(customer_device);
+  }
+
+  res.json({ customer_device });
 });
 
 /* clear cookies/cache/reload */
