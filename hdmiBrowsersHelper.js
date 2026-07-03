@@ -9,6 +9,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn, execSync } = require("child_process");
+const { getDisplayTopology } = require("./display-topology");
 
 // ---------------- tiny utils ----------------
 function which(cmd) { try { return execSync(`command -v ${cmd}`).toString().trim(); } catch { return null; } }
@@ -79,16 +80,16 @@ class HdmiBrowserSupervisor {
       which("chromium-browser") ||
       "/usr/bin/chromium";
 
-    const prof1 = opts.profile1 || `${home}/.config/single-profile-1`;
-    const prof2 = opts.profile2 || `${home}/.config/single-profile-2`;
-
-    const hdmi1Name = opts.hdmi1Name || "HDMI-1";
-    const hdmi2Name = opts.hdmi2Name || "HDMI-2";
+    const profiles = {
+      "1": opts.profile1 || `${home}/.config/single-profile-1`,
+      "2": opts.profile2 || `${home}/.config/single-profile-2`,
+      "3": opts.profile3 || `${home}/.config/single-profile-3`,
+    };
 
     const logDir = opts.logDir || `${home}/.local/share/hdmi-launcher`;
     fs.mkdirSync(logDir, { recursive: true });
 
-    this.cfg = { desktopUser, display, home, xauth, uid, xdg, isRoot, browser, prof1, prof2, hdmi1Name, hdmi2Name, logDir };
+    this.cfg = { desktopUser, display, home, xauth, uid, xdg, isRoot, browser, profiles, logDir };
 
     process.env.DISPLAY = display;
     process.env.XAUTHORITY = xauth;
@@ -138,20 +139,31 @@ class HdmiBrowserSupervisor {
   }
 
   layoutByPort() {
-    const H1 = this.cfg.hdmi1Name;
-    const H2 = this.cfg.hdmi2Name;
+    const topology = getDisplayTopology({ display: this.cfg.display, xauthority: this.cfg.xauth });
+    const orderedScreens = Object.keys(topology.screens || {})
+      .sort((a, b) => Number(a) - Number(b))
+      .map(id => topology.screens[id]);
+    let anchor = null;
 
-    try { sh(`DISPLAY=${this.cfg.display} xrandr --output ${H1} --auto --primary --pos 0x0`); } catch { }
-    const q1 = this.xrandrQuery();
-    const h1Up = q1[H1] && q1[H1].status === "connected" && Number.isFinite(q1[H1].width);
-
-    try { sh(`DISPLAY=${this.cfg.display} xrandr --output ${H2} --auto ${h1Up ? `--right-of ${H1}` : ""}`); } catch { }
+    for (const screen of orderedScreens) {
+      const place = anchor ? `--right-of ${anchor}` : "--primary --pos 0x0";
+      try { sh(`DISPLAY=${this.cfg.display} xrandr --output ${screen.connector} --auto ${place}`); } catch { }
+      const q = this.xrandrQuery();
+      const out = q[screen.connector];
+      if (out && out.status === "connected" && Number.isFinite(out.width)) {
+        anchor = screen.connector;
+      }
+    }
 
     const q2 = this.xrandrQuery();
     const mkWin = (o) => o && o.status === "connected" && [o.width, o.height, o.x, o.y].every(Number.isFinite)
       ? { pos: `${o.x},${o.y}`, size: `${o.width},${o.height}` } : null;
 
-    return { win1: mkWin(q2[H1]), win2: mkWin(q2[H2]), debugQ: q2 };
+    const windows = {};
+    for (const screen of orderedScreens) {
+      windows[screen.id] = mkWin(q2[screen.connector]);
+    }
+    return { windows, debugQ: q2, topology };
   }
 
   killChromium() { try { sh(`pkill -f ${this.cfg.browser}`); } catch { } }
@@ -249,24 +261,35 @@ async start() {
     this.killChromium();
     await sleep(800);
 
-    let win1=null, win2=null, lastQ={};
+    let windows={}, lastQ={}, topology={ screens: {} };
     for (let i=0;i<4;i++){
-      const { win1:w1, win2:w2, debugQ } = this.layoutByPort();
-      win1=w1; win2=w2; lastQ=debugQ;
-      if (win1 || win2) break;
+      const layout = this.layoutByPort();
+      windows=layout.windows || {}; lastQ=layout.debugQ || {}; topology=layout.topology || topology;
+      if (Object.values(windows).some(Boolean)) break;
       await sleep(200);
     }
-    if (!win1 && !win2) {
+    if (!Object.values(windows).some(Boolean)) {
       console.log(ts(), "No usable geometry yet. xrandr dump:", JSON.stringify(lastQ, null, 2));
       await sleep(1500);
       continue;
     }
 
     this.children = [];
-    if (win1) this.children.push(this.launchChromium({ profileDir: this.cfg.prof1, debugPort: 9222, pos: win1.pos, size: win1.size, tag: "hdmi1" }));
-    else     console.log(ts(), "HDMI-1 not connected. Skipping browser 1.");
-    if (win2) this.children.push(this.launchChromium({ profileDir: this.cfg.prof2, debugPort: 9223, pos: win2.pos, size: win2.size, tag: "hdmi2" }));
-    else     console.log(ts(), "HDMI-2 not connected. Skipping browser 2.");
+    for (const id of Object.keys(topology.screens || {}).sort((a, b) => Number(a) - Number(b))) {
+      const screen = topology.screens[id];
+      const win = windows[id];
+      if (win) {
+        this.children.push(this.launchChromium({
+          profileDir: this.cfg.profiles[id],
+          debugPort: screen.port,
+          pos: win.pos,
+          size: win.size,
+          tag: `hdmi${id}`
+        }));
+      } else {
+        console.log(ts(), `${screen.connector} not connected. Skipping browser ${id}.`);
+      }
+    }
 
     if (this.children.length === 0) { await sleep(2500); continue; }
 

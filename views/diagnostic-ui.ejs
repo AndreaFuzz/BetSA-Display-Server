@@ -26,13 +26,17 @@
     <h1>BetSA Device</h1>
     <div>Version <%= version %></div>
 
-    <% if (screen === "1" || screen === "2") { %>
-      <div class="badge">Viewing Screen <%= screen %> (HDMI-<%= screen %>)</div>
+    <%
+      const mappedScreen = d.displayMapping && d.displayMapping[screen];
+    %>
+    <% if (mappedScreen) { %>
+      <div class="badge">Viewing Screen <%= screen %> (<%= mappedScreen.connector %>)</div>
     <% } %>
 
     <div id="time"><%= d.time %></div>
     <div>Hostname <%= d.hostname %></div>
     <div>Arch <%= d.arch %></div>
+    <div>Kind <%= d.deviceKind %></div>
     <div>Model <%= d.deviceModel %></div>
     <h2>Network</h2>
     <table>
@@ -51,42 +55,49 @@
         if (s.length <= 30) return s;
         return "..." + s.slice(-30);
       }
+      const rows = Object.keys(d.displayMapping || {})
+        .sort(function(a, b){ return Number(a) - Number(b); })
+        .map(function(id){ return d.displayMapping[id]; });
     %>
     <table>
       <thead>
         <tr>
+          <th>Screen</th>
           <th>Port</th>
           <th>Present</th>
           <th>Status</th>
           <th>Geometry</th>
+          <th>DevTools</th>
           <th>Saved URL (tail)</th>
         </tr>
       </thead>
       <tbody>
-        <% 
-          const rows = [
-            { id: "1", name: "HDMI-1", url: (urls && urls.hdmi1) ? urls.hdmi1 : "" },
-            { id: "2", name: "HDMI-2", url: (urls && urls.hdmi2) ? urls.hdmi2 : "" },
-          ];
-          rows.forEach(function(r){
-            const h = d.hdmi && d.hdmi[r.name];
-            const present = h ? h.present : false;
-            const status  = h ? h.status  : "unavailable";
-            const geom    = (h && h.status === "connected" && typeof h.w === "number")
-                            ? (h.w + "x" + h.h + " +" + h.x + "," + h.y)
-                            : "—";
-            const statusCls = status === "connected" ? "ok" : (status === "disconnected" ? "warn" : "err");
+        <% rows.forEach(function(r){
+             const h = d.hdmi && d.hdmi[r.connector];
+             const present = h ? h.present : false;
+             const status  = h ? h.status  : "unavailable";
+             const geom    = (h && h.status === "connected" && typeof h.w === "number")
+                             ? (h.w + "x" + h.h + " +" + h.x + "," + h.y)
+                             : "-";
+             const statusCls = status === "connected" ? "ok" : (status === "disconnected" ? "warn" : "err");
+             const url = urls && r.key ? urls[r.key] : "";
         %>
           <tr>
-            <td><%= r.name %></td>
+            <td><%= r.id %></td>
+            <td><%= r.connector %></td>
             <td class="<%= present ? 'ok' : 'err' %>"><%= present ? 'yes' : 'no' %></td>
             <td class="<%= statusCls %>"><%= status %></td>
             <td class="muted"><%= geom %></td>
-            <td class="mono"><%= shortUrl(r.url) %></td>
+            <td class="mono"><%= r.port %></td>
+            <td class="mono"><%= shortUrl(url) %></td>
           </tr>
         <% }); %>
       </tbody>
     </table>
+
+    <% if (d.screen3UnavailableReason) { %>
+      <div class="muted">Screen 3 <%= d.screen3UnavailableReason %></div>
+    <% } %>
 
     <% if (target) { %>
       <div id="countdown">Redirecting in <span id="count">5</span>...</div>
@@ -94,7 +105,6 @@
   </div>
 
   <script>
-    // live Johannesburg clock
     function updateTime(){
       document.getElementById('time').textContent =
         new Date().toLocaleString('en-ZA', {timeZone:'Africa/Johannesburg'});
@@ -102,7 +112,6 @@
     updateTime();
     setInterval(updateTime, 1000);
 
-    // optional redirect countdown
     <% if (target) { %>
       (function(){
         var seconds = 5;

@@ -1,54 +1,86 @@
-// screen-map.js — PORT-BASED binding: HDMI-1 -> 9222, HDMI-2 -> 9223
 "use strict";
+
+const { getDisplayTopology, ALL_SCREEN_IDS, stateKeyForScreen } = require("./display-topology");
 
 function initScreenControllers(opts) {
   const {
     DevToolsController,
     loadState,
     log = console,
+    getTopology = getDisplayTopology,
   } = opts;
 
-  const PORTS = { "1": 9222, "2": 9223 };
+  const controllers = {};
+  const desired = { "1": null, "2": null, "3": null };
 
-  let controllers = { "1": null, "2": null };
-  let desired = { "1": null, "2": null };
-
-  // Load saved URLs (hdmi1/hdmi2) and apply as soon as possible
-  try {
-    const state = typeof loadState === "function" ? loadState() : { hdmi1: null, hdmi2: null };
-    if (state && typeof state === "object") {
-      desired["1"] = state.hdmi1 || null;
-      desired["2"] = state.hdmi2 || null;
+  function refreshDesiredFromState() {
+    try {
+      const state = typeof loadState === "function" ? loadState() : {};
+      for (const id of ALL_SCREEN_IDS) {
+        const key = stateKeyForScreen(id);
+        if (key && state && typeof state[key] !== "undefined") {
+          desired[id] = state[key] || null;
+        }
+      }
+    } catch (e) {
+      log.warn(`[screen-map] loadState failed: ${e.message || e}`);
     }
-  } catch (e) {
-    log.warn(`[screen-map] loadState failed: ${e.message || e}`);
   }
 
-  function ensureController(id) {
-    if (controllers[id]) return controllers[id];
-    const port = PORTS[id];
-    const c = new DevToolsController(id, port);
-    c.port = port;
+  function currentTopology() {
+    try {
+      return getTopology();
+    } catch (e) {
+      log.warn(`[screen-map] topology failed: ${e.message || e}`);
+      return { screens: {} };
+    }
+  }
+
+  function ensureController(id, topology = currentTopology()) {
+    const screen = topology.screens && topology.screens[id];
+    if (!screen) return null;
+    if (controllers[id] && controllers[id].port === screen.port) return controllers[id];
+
+    const c = new DevToolsController(id, screen.port);
+    c.port = screen.port;
     controllers[id] = c;
     if (desired[id]) c.navigate(desired[id]);
-    log.info(`[screen-map] controller ${id} -> port ${port} (port-based)`);
+    log.info(`[screen-map] controller ${id} -> ${screen.connector} port ${screen.port}`);
     return c;
   }
 
-  // Build both controllers up front; they auto-reconnect if the browser is not up yet
-  ensureController("1");
-  ensureController("2");
+  refreshDesiredFromState();
+
+  // Build the legacy controllers up front. Screen 3 is added only when present
+  // in topology, but redirectBrowser("3", ...) can remember the desired URL.
+  const initial = currentTopology();
+  ensureController("1", initial);
+  ensureController("2", initial);
+  ensureController("3", initial);
 
   function redirectBrowser(id, url) {
-    if (id !== "1" && id !== "2") return;
+    id = String(id);
+    if (!ALL_SCREEN_IDS.includes(id)) return;
     desired[id] = url || null;
-    const c = controllers[id] || ensureController(id);
+
+    const topology = currentTopology();
+    const c = ensureController(id, topology);
+    if (!c) {
+      log.info(`[screen-map] desired[${id}] = ${url || "null"} (screen not mapped)`);
+      return;
+    }
     if (url) c.navigate(url);
     log.info(`[screen-map] desired[${id}] = ${url || "null"}`);
   }
 
   function getCurrentPorts() {
-    return { "1": PORTS["1"], "2": PORTS["2"] };
+    const topology = currentTopology();
+    const ports = {};
+    for (const id of Object.keys(topology.screens || {})) {
+      ports[id] = topology.screens[id].port;
+      ensureController(id, topology);
+    }
+    return ports;
   }
 
   return { redirectBrowser, getCurrentPorts };

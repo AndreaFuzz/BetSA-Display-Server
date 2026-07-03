@@ -21,11 +21,11 @@ const autopatch = require("./auto-patch");
 const { initScreenControllers } = require("./screen-map");
 const { HdmiBrowserSupervisor, stopBrowsersServiceNow } = require("./hdmiBrowsersHelper");
 const { syncChromeWhitelist } = require("./chrome-whitelist-sync");
+const { getDisplayTopology, ALL_SCREEN_IDS, stateKeyForScreen } = require("./display-topology");
 const PORT = 8080;
 const STATE_FILE = "/home/admin/kiosk/urls.json";
 const POINTER_FILE = "/home/admin/kiosk/pointer.json";
 const CUSTOMER_DEVICE_FILE = "/home/admin/kiosk/customer-device.json";
-const SCREEN_PORT = { "1": 9222, "2": 9223 };
 const HUB = "http://10.1.220.219:7070";
 const URLS_TS_FILE = "/home/admin/kiosk/urls.changed.json";
 
@@ -124,12 +124,13 @@ function safeAnnounceCustomerDevice(customerDevice) {
 
 function announceSelf() {
   const mac = currentMac();
+  const topology = getDisplayTopology();
   postToHub("/device", {
     mac,
-    urls: loadState(),
+    urls: loadStateForTopology(topology),
     mouse: loadPointerState(),
     customer_device: loadCustomerDeviceState().customer_device,
-    diag: getDiagnostics()
+    diag: getDiagnostics(topology)
   });
 }
 
@@ -215,8 +216,29 @@ const { redirectBrowser, getCurrentPorts } = initScreenControllers({
 /* ---------------------------------------------------------------------- */
 /* state helpers */
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); }
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    return normalizeUrlState(raw);
+  }
   catch { return { hdmi1: null, hdmi2: null }; }
+}
+function normalizeUrlState(raw) {
+  const state = raw && typeof raw === "object" ? raw : {};
+  const out = {
+    hdmi1: typeof state.hdmi1 === "undefined" ? null : state.hdmi1,
+    hdmi2: typeof state.hdmi2 === "undefined" ? null : state.hdmi2,
+  };
+  if (typeof state.hdmi3 !== "undefined") out.hdmi3 = state.hdmi3;
+  return out;
+}
+function loadStateForTopology(topology = getDisplayTopology()) {
+  const state = loadState();
+  const out = {};
+  for (const id of Object.keys(topology.screens || {})) {
+    const key = stateKeyForScreen(id);
+    if (key) out[key] = typeof state[key] === "undefined" ? null : state[key];
+  }
+  return out;
 }
 function saveState(s) {
   try {
@@ -224,69 +246,9 @@ function saveState(s) {
     fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
   } catch (e) { console.error("Could not write state:", e); }
 }
- // --- HDMI status helpers (port-true by connector name) ---
-function _runXR(cmd) {
-  try {
-    const env = {
-      ...process.env,
-      DISPLAY: process.env.DISPLAY || ":0",
-      XAUTHORITY: process.env.XAUTHORITY || "/home/admin/.Xauthority",
-    };
-    return execSync(cmd, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env }).toString();
-  } catch {
-    return "";
-  }
-}
 
-// Returns an object like:
-// {
-//   "HDMI-1": { present:true, status:"connected"|"disconnected", w:1920, h:1080, x:0, y:0 },
-//   "HDMI-2": { present:false, status:"unavailable" }   // if connector not exposed by GPU
-// }
-function getHdmiStatus() {
-  const xr = _runXR("xrandr --query");
-  const want = ["HDMI-1", "HDMI-2"];
-  const map = {};
-
-  for (const name of want) {
-    const line = xr.match(new RegExp(`^${name}\\s+(connected|disconnected)\\b(.*)$`, "m"));
-    if (!line) {
-      // The connector name is not present at all in xrandr output
-      map[name] = { present: false, status: "unavailable" };
-      continue;
-    }
-    const status = line[1];
-    const tail = line[2] || "";
-    let w, h, x, y;
-    const g = tail.match(/(\d{2,5})x(\d{2,5})\+(\d{1,5})\+(\d{1,5})/);
-    if (g) { w = +g[1]; h = +g[2]; x = +g[3]; y = +g[4]; }
-    map[name] = {
-      present: true,
-      status,
-      ...(status === "connected" && Number.isFinite(w) ? { w, h, x, y } : {})
-    };
-  }
-  return map;
-}
- 
 /* diagnostics helper */
-function getDiagnostics() {
-  function detectModel() {
-    try {
-      const m = fs.readFileSync("/proc/device-tree/model", "utf8").trim();
-      if (m) return m;
-    } catch {}
-    const dmi = "/sys/devices/virtual/dmi/id";
-    try {
-      const prod = fs.readFileSync(path.join(dmi, "product_name"), "utf8").trim();
-      const ver  = fs.readFileSync(path.join(dmi, "product_version"), "utf8").trim();
-      const ven  = fs.readFileSync(path.join(dmi, "sys_vendor"), "utf8").trim();
-      const parts = [ven, prod, ver].filter(Boolean);
-      if (parts.length) return parts.join(" ");
-    } catch {}
-    return "unknown";
-  }
-
+function getDiagnostics(topology = getDisplayTopology()) {
   // External IPv4 interfaces
   const nets = os.networkInterfaces();
   const ifaces = [];
@@ -303,23 +265,39 @@ function getDiagnostics() {
   const bootIso = new Date(Date.now() - os.uptime() * 1000).toISOString();
   const urlsTs = loadUrlsChangedTs();
   const urlsIso = urlsTs ? new Date(urlsTs).toISOString() : null;
-
-  // HDMI ports status (from xrandr)
-  const hdmi = getHdmiStatus(); // { "HDMI-1": {...}, "HDMI-2": {...} }
+  const displayMapping = {};
+  for (const id of Object.keys(topology.screens || {})) {
+    const screen = topology.screens[id];
+    displayMapping[id] = {
+      id,
+      key: screen.key,
+      connector: screen.connector,
+      port: screen.port,
+      present: screen.present,
+      status: screen.status,
+      connected: screen.connected,
+      ...(screen.connected && Number.isFinite(screen.w)
+        ? { w: screen.w, h: screen.h, x: screen.x, y: screen.y }
+        : {}),
+    };
+  }
 
   return {
     time: new Date().toLocaleString("en-ZA", tz),
     hostname: os.hostname(),
     arch: os.arch(),
-    deviceModel: detectModel(),
+    deviceKind: topology.deviceKind,
+    deviceModel: topology.deviceModel,
     network: ifaces,
     patch: getLatestPatch(),
 
     lastReboot: bootIso,
     urlsLastChanged: urlsIso,
 
-    // only this for displays
-    hdmi
+    hdmi: topology.hdmi,
+    displayMapping,
+    screen3UnavailableReason: topology.screen3UnavailableReason,
+    displayReasons: topology.reasons || []
   };
 }
 
@@ -407,13 +385,13 @@ app.get("/screenshot/:id", async (req, res) => {
 
 app.get("/diagnostic", (_, res) => res.json(getDiagnostics()));
 app.get("/diagnostic-ui", (req, res) => {
-  const state  = loadState();
-  const screen = req.query.screen;
-  const target = screen === "1" ? state.hdmi1
-               : screen === "2" ? state.hdmi2
-               : null;
+  const topology = getDisplayTopology();
+  const state  = loadStateForTopology(topology);
+  const screen = String(req.query.screen || "");
+  const mapped = topology.screens && topology.screens[screen];
+  const target = mapped ? state[mapped.key] : null;
   res.render("diagnostic-ui", {
-    d: getDiagnostics(),
+    d: getDiagnostics(topology),
     urls: state,
     target,
     screen,
@@ -423,35 +401,42 @@ app.get("/diagnostic-ui", (req, res) => {
 
 app.post("/reboot", rebootGuard.handleRebootBlocking);
 
-app.get("/saved-urls", (_, res) => res.json(loadState()));
+app.get("/saved-urls", (_, res) => {
+  const topology = getDisplayTopology();
+  res.json(loadStateForTopology(topology));
+});
 app.post("/saved-urls", (req, res) => {
-  const { hdmi1, hdmi2 } = req.body || {};
+  const { hdmi1, hdmi2, hdmi3 } = req.body || {};
   const ok = v => typeof v === "string" || v === null || typeof v === "undefined";
-  if (!ok(hdmi1) || !ok(hdmi2)) return res.status(400).send("hdmi1/hdmi2 bad type");
+  if (!ok(hdmi1) || !ok(hdmi2) || !ok(hdmi3)) return res.status(400).send("hdmi1/hdmi2/hdmi3 bad type");
 
+  const topology = getDisplayTopology();
   const state = loadState();
-  let changed = false;
 
-  if (typeof hdmi1 !== "undefined") {
-    if (hdmi1 !== state.hdmi1) changed = true;
-    state.hdmi1 = hdmi1;
-    if (typeof hdmi1 === "string" && hdmi1) redirectBrowser("1", hdmi1);
+  function applyUrl(id, value) {
+    if (typeof value === "undefined") return;
+    const key = stateKeyForScreen(id);
+    if (!key) return;
+    if (id === "3" && !(topology.screens && topology.screens["3"])) {
+      console.warn("[saved-urls] ignored hdmi3 update because screen 3 is not mapped");
+      return;
+    }
+    state[key] = value;
+    if (typeof value === "string" && value) redirectBrowser(id, value);
   }
-  if (typeof hdmi2 !== "undefined") {
-    if (hdmi2 !== state.hdmi2) changed = true;
-    state.hdmi2 = hdmi2;
-    if (typeof hdmi2 === "string" && hdmi2) redirectBrowser("2", hdmi2);
-  }
+
+  applyUrl("1", hdmi1);
+  applyUrl("2", hdmi2);
+  applyUrl("3", hdmi3);
 
   saveState(state);
+  const responseState = loadStateForTopology(topology);
 
-   
-    bumpUrlsChangedTs();     // single timestamp for any URL change
-    announceUrls(state);     // keep your existing urls event
-    announceSelf();          // push fresh diagnostics (includes updated urlsLastChanged)
-   
+  bumpUrlsChangedTs();     // single timestamp for any URL change
+  announceUrls(responseState);     // keep your existing urls event
+  announceSelf();          // push fresh diagnostics (includes updated urlsLastChanged)
 
-  res.json(state);
+  res.json(responseState);
 });
 
 
@@ -519,13 +504,16 @@ function clearCookiesCacheAndRefresh(port) {
   });
 }
 app.post("/clear-cookies/:id", async (req, res) => {
-  const port = SCREEN_PORT[req.params.id];
+  const id = String(req.params.id);
+  const topology = getDisplayTopology();
+  const screen = topology.screens && topology.screens[id];
+  const port = screen && screen.port;
   if (!port) return res.status(400).send("invalid HDMI id");
   try {
     await clearCookiesCacheAndRefresh(port);
-    res.send(`Cookies, cache cleared and page reloaded for HDMI-${req.params.id}`);
+    res.send(`Cookies, cache cleared and page reloaded for ${screen.connector}`);
   } catch (e) {
-    console.error(`[cookies] HDMI-${req.params.id} failed:`, e.message);
+    console.error(`[cookies] ${screen.connector} failed:`, e.message);
     res.status(500).send(`failed: ${e.message}`);
   }
 });
@@ -547,10 +535,10 @@ app.get("/autopatch/check", (req, res) => {
 
 /* live console logs over SSE (unchanged) */
 app.get("/console/:id?", (req, res) => {
-  const ports = getCurrentPorts(); // { "1": <port>, "2": <port> }
+  const ports = getCurrentPorts(); // mapped screen id -> DevTools port
   const want = (() => {
-    const id = req.params.id;
-    if (id === "1" || id === "2") return [[id, ports[id]]];
+    const id = String(req.params.id || "");
+    if (ALL_SCREEN_IDS.includes(id)) return [[id, ports[id]]];
     return Object.entries(ports);
   })();
 
@@ -621,6 +609,7 @@ app.listen(PORT, async () => {
   setTimeout(() => {
     redirectBrowser("1", `${diag}?screen=1`);
     redirectBrowser("2", `${diag}?screen=2`);
+    redirectBrowser("3", `${diag}?screen=3`);
   }, 2000);
 
   autopatch.checkAndApply();

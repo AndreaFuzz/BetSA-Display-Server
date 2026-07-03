@@ -1,74 +1,76 @@
-// screenshot.js — port-true screenshots: HDMI-1 -> screen 1, HDMI-2 -> screen 2
 "use strict";
 
 const fs = require("fs");
 const http = require("http");
 const WebSocket = require("ws");
 const { execSync } = require("child_process");
+const { getDisplayTopology, stateKeyForScreen } = require("./display-topology");
 
 const DEFAULT_DISPLAY = ":0";
-const DEFAULT_XAUTH   = "/home/admin/.Xauthority";
-const STATE_FILE      = "/home/admin/kiosk/urls.json";
-const SCALE_DIVISOR   = 2;
+const DEFAULT_XAUTH = "/home/admin/.Xauthority";
+const STATE_FILE = "/home/admin/kiosk/urls.json";
+const SCALE_DIVISOR = 2;
 
-// fixed port mapping by physical output
-const PORT_FOR = { "1": 9222, "2": 9223 };
-const OUT_FOR  = { "1": "HDMI-1", "2": "HDMI-2" };
-
-/* -------- exec helpers -------- */
 function run(cmd, opts = {}) {
-  const env = { ...process.env, DISPLAY: process.env.DISPLAY || DEFAULT_DISPLAY, XAUTHORITY: process.env.XAUTHORITY || DEFAULT_XAUTH };
-  try { return execSync(cmd, { encoding: "utf8", stdio: ["ignore","pipe","pipe"], env, ...opts }).toString(); }
-  catch (e) { const msg = (e.stderr || e.stdout || e.message || "").toString().split("\n")[0]; console.warn(`[capture] run failed: ${cmd} -> ${msg}`); return ""; }
+  const env = {
+    ...process.env,
+    DISPLAY: process.env.DISPLAY || DEFAULT_DISPLAY,
+    XAUTHORITY: process.env.XAUTHORITY || DEFAULT_XAUTH,
+  };
+  try {
+    return execSync(cmd, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+      ...opts,
+    }).toString();
+  } catch (e) {
+    const msg = (e.stderr || e.stdout || e.message || "").toString().split("\n")[0];
+    console.warn(`[capture] run failed: ${cmd} -> ${msg}`);
+    return "";
+  }
 }
 function have(cmd){ return !!run(`command -v ${cmd} || true`).trim(); }
 function safeUnlink(p){ try{ fs.unlinkSync(p); } catch{} }
 
-/* -------- layout / connection helpers -------- */
 function getOutputs() {
-  const out = run("xrandr --query");
-  const con = {};
-  // quick status for HDMI-1/HDMI-2
-  for (const id of ["1","2"]) {
-    const name = OUT_FOR[id];
-    const re = new RegExp(`^${name}\\s+(connected|disconnected)`, "m");
-    const m = out.match(re);
-    con[id] = !!(m && m[1] === "connected");
-  }
-  // geometry map per *name*
-  const rx = /^(HDMI-\d)\s+connected.*?(\d+)x(\d+)\+(\d+)\+(\d+)/gm;
-  let m; const headsByName = {};
-  while ((m = rx.exec(out)) !== null) {
-    headsByName[m[1]] = { name:m[1], w:+m[2], h:+m[3], x:+m[4], y:+m[5] };
-  }
-  // total size (best-effort)
-  const scr = out.match(/current\s+(\d+)\s+x\s+(\d+)/);
-  const total = { W: scr ? +scr[1] : NaN, H: scr ? +scr[2] : NaN };
-  if (!Number.isFinite(total.W) || !Number.isFinite(total.H)) {
-    const heads = Object.values(headsByName);
-    if (heads.length) {
-      const minX = Math.min(...heads.map(h=>h.x));
-      const maxX = Math.max(...heads.map(h=>h.x+h.w));
-      const minY = Math.min(...heads.map(h=>h.y));
-      const maxY = Math.max(...heads.map(h=>h.y+h.h));
-      total.W = maxX-minX; total.H = maxY-minY;
-    } else {
-      total.W = 1920; total.H = 1080;
+  const topology = getDisplayTopology();
+  const connected = {};
+  const headsByName = {};
+
+  for (const [id, screen] of Object.entries(topology.screens || {})) {
+    connected[id] = !!screen.connected;
+    if (screen.connected && Number.isFinite(screen.w)) {
+      headsByName[screen.connector] = {
+        name: screen.connector,
+        w: screen.w,
+        h: screen.h,
+        x: screen.x,
+        y: screen.y,
+      };
     }
   }
-  return { connected: con, headsByName, total };
+
+  return { connected, headsByName, total: topology.total, topology };
 }
-function geomForId(id, headsByName) {
-  const name = OUT_FOR[id];
-  return headsByName[name] || null; // null if that physical output isn’t active
+function screenForId(id, topology) {
+  return topology.screens && topology.screens[String(id)] ? topology.screens[String(id)] : null;
+}
+function geomForId(id, headsByName, topology) {
+  const screen = screenForId(id, topology);
+  if (!screen) return null;
+  return headsByName[screen.connector] || null;
 }
 
-/* -------- expected URL helpers (unchanged) -------- */
 function loadState(){ try { return JSON.parse(fs.readFileSync(STATE_FILE,"utf8")); } catch { return { hdmi1:null, hdmi2:null }; } }
-function expectedFor(id){ const s=loadState(); return id==="1"? s.hdmi1 : id==="2" ? s.hdmi2 : null; }
+function expectedFor(id, topology){
+  const key = stateKeyForScreen(id);
+  const screen = screenForId(id, topology);
+  const state = loadState();
+  return screen && key ? state[key] : null;
+}
 function normalizeUrl(u){ if(!u) return ""; try { return new URL(u).href; } catch { return String(u); } }
 
-/* -------- DevTools helpers -------- */
 function fetchJson(port){
   return new Promise((res,rej)=>{
     http.get({host:"127.0.0.1", port, path:"/json"}, r=>{
@@ -77,14 +79,13 @@ function fetchJson(port){
   });
 }
 
-/* -------- DevTools capture bound to fixed port -------- */
 async function captureViaDevtoolsTruth(screenId, quality){
-  const { connected } = getOutputs();
-  if (screenId === "1" && !connected["1"]) throw new Error("screen 1 not connected");
-  if (screenId === "2" && !connected["2"]) throw new Error("screen 2 not connected");
+  const { connected, topology } = getOutputs();
+  const screen = screenForId(screenId, topology);
+  if (!screen) throw new Error(`screen ${screenId} not mapped`);
+  if (!connected[screenId]) throw new Error(`screen ${screenId} not connected`);
 
-  const port = PORT_FOR[screenId];
-  const list = await fetchJson(port);
+  const list = await fetchJson(screen.port);
   const page = list.find(t=>t.type==="page");
   if (!page) throw new Error("no page target");
 
@@ -114,7 +115,7 @@ async function captureViaDevtoolsTruth(screenId, quality){
 
   const urlR = await send("Runtime.evaluate",{ expression:"location.href", returnByValue:true });
   const cur  = normalizeUrl(urlR?.result?.value || "");
-  const exp  = normalizeUrl(expectedFor(screenId) || "");
+  const exp  = normalizeUrl(expectedFor(screenId, topology) || "");
 
   if (exp && cur !== exp) { ws.close(); throw new Error(`url mismatch: expected ${exp} but at ${cur}`); }
   if (!cur || cur==="about:blank" || cur.startsWith("chrome-error://")) { ws.close(); throw new Error(`bad url: ${cur || "empty"}`); }
@@ -124,18 +125,18 @@ async function captureViaDevtoolsTruth(screenId, quality){
   });
   ws.close();
   const buf = Buffer.from(cap.data, "base64");
-  console.info(`[capture] method=devtools_truth port=${port} url=${cur}`);
+  console.info(`[capture] method=devtools_truth screen=${screenId} connector=${screen.connector} port=${screen.port} url=${cur}`);
   return await scaleMemoryToJpeg(buf, quality);
 }
 
-/* -------- X11 full-desktop + crop by output name -------- */
 async function captureViaX11FullCrop(screenId, quality){
   if (!have("ffmpeg")) throw new Error("ffmpeg not available");
-  const { total, headsByName, connected } = getOutputs();
-  if (screenId === "1" && !connected["1"]) throw new Error("screen 1 not connected");
-  if (screenId === "2" && !connected["2"]) throw new Error("screen 2 not connected");
+  const { total, headsByName, connected, topology } = getOutputs();
+  const screen = screenForId(screenId, topology);
+  if (!screen) throw new Error(`screen ${screenId} not mapped`);
+  if (!connected[screenId]) throw new Error(`screen ${screenId} not connected`);
 
-  const g = geomForId(screenId, headsByName);
+  const g = geomForId(screenId, headsByName, topology);
   if (!g) throw new Error(`screen ${screenId} not connected`);
 
   const W = total.W, H = total.H;
@@ -153,16 +154,15 @@ async function captureViaX11FullCrop(screenId, quality){
   return await compressFile(tmpPng, quality);
 }
 
-/* -------- public API -------- */
 async function captureScreenshot(id, quality = 70){
-  try { return await captureViaDevtoolsTruth(id, quality); }
+  const screenId = String(id);
+  try { return await captureViaDevtoolsTruth(screenId, quality); }
   catch (e) { console.warn(`[capture] devtools path failed: ${e.message || e}`); }
-  try { return await captureViaX11FullCrop(id, quality); }
+  try { return await captureViaX11FullCrop(screenId, quality); }
   catch (e) { console.warn(`[capture] x11 fallback failed: ${e.message || e}`); }
   throw new Error("screenshot failed: all methods exhausted");
 }
 
-/* -------- scaling/compression (unchanged) -------- */
 let _sharpTried=false, _sharp=null;
 function tryLoadSharp(){ if(_sharpTried) return _sharp; _sharpTried=true; try{ _sharp=require("sharp"); }catch(e){ console.warn("[compress] sharp not available:", e.message); _sharp=null; } return _sharp; }
 function mapJpegQualityToFfmpegQ(q){ const v=Math.round(31 - Math.max(1,Math.min(100,q))*(29/100)); return Math.max(2,Math.min(31,v)); }
